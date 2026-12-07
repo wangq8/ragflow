@@ -6,41 +6,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"reflect"
 	"slices"
-	"strings"
 
+	"ragflow/internal/engine/internal/esoscommon"
 	"ragflow/internal/engine/types"
 )
 
-// Keyword buckets expand lists into separate values. When the caller needs
-// source order, encode a list as one key with escaped line separators.
-const chunkGroupValueScript = `
-def value = params['_source'][params.field];
-if (value instanceof String) {
-    emit('s' + value);
-} else if (value instanceof List) {
-    StringBuilder key = new StringBuilder('l');
-    for (def item : value) {
-        if (item instanceof String) {
-            key.append('s').append(item.replace('%', '%25').replace(params.separator, '%0A'));
-        }
-        key.append(params.separator);
-    }
-    emit(key.toString());
-}`
-
-const chunkGroupAggregation = "chunk_groups"
-const chunkGroupPageSize = 500
-const chunkGroupHasContent = "ragflow_group_has_content"
-
-type chunkGroupPage struct {
-	AfterKey map[string]any `json:"after_key"`
-	Buckets  []struct {
-		Key   map[string]any `json:"key"`
-		Count int64          `json:"doc_count"`
-	} `json:"buckets"`
+const chunkGroupValueScript = esoscommon.ChunkGroupValueFunction + `
+String key = groupValue(params['_source'][params.field], params.separator);
+if (key != null) {
+    emit(key);
 }
+`
+
+const chunkGroupHasContent = "ragflow_group_has_content"
 
 func (e *Engine) GroupChunks(ctx context.Context, req types.ChunkGroupRequest, visit types.ChunkGroupVisitor) error {
 	filter := req.Filter
@@ -48,32 +27,12 @@ func (e *Engine) GroupChunks(ctx context.Context, req types.ChunkGroupRequest, v
 		filter = map[string]any{"and": []map[string]any{filter, types.AnyChunkFieldExists(req.RequireAnyField)}}
 	}
 	body, composite, scriptedFields := chunkGroupQuery(req, filter)
-	for {
-		page, err := e.searchChunkGroups(ctx, req.IndexName, body)
-		if err != nil {
-			return err
-		}
-		if page == nil || len(page.Buckets) == 0 {
-			return nil
-		}
-		for _, bucket := range page.Buckets {
-			for _, field := range scriptedFields {
-				if key, ok := bucket.Key[field]; ok {
-					bucket.Key[field] = decodeChunkGroupValue(key)
-				}
-			}
-			if err := visit(types.ChunkGroup{Fields: bucket.Key, Count: bucket.Count}); err != nil {
-				return err
-			}
-		}
-		if len(page.Buckets) < chunkGroupPageSize || len(page.AfterKey) == 0 {
-			return nil
-		}
-		if reflect.DeepEqual(composite["after"], page.AfterKey) {
-			return fmt.Errorf("elasticsearch chunk grouping did not advance the bucket cursor")
-		}
-		composite["after"] = page.AfterKey
-	}
+	return esoscommon.VisitChunkGroupPages("elasticsearch", composite, func() (*esoscommon.ChunkGroupPage, error) {
+		return e.searchChunkGroups(ctx, req.IndexName, body)
+	}, func(group types.ChunkGroup) error {
+		esoscommon.DecodeChunkGroupFields(group.Fields, scriptedFields)
+		return visit(group)
+	})
 }
 
 func chunkGroupQuery(req types.ChunkGroupRequest, filter map[string]any) (body, composite map[string]any, scriptedFields []string) {
@@ -96,7 +55,7 @@ func chunkGroupQuery(req types.ChunkGroupRequest, filter map[string]any) (body, 
 			"terms": map[string]any{"field": groupField, "missing_bucket": true},
 		}})
 	}
-	composite = map[string]any{"size": chunkGroupPageSize, "sources": sources}
+	composite = map[string]any{"size": esoscommon.ChunkGroupPageSize, "sources": sources}
 	query := buildBoolQueryFromCondition(filter, []string{req.DatasetID}, false, false)
 	if req.RequireNonEmptyContent {
 		// An indexed-field exists check also matches empty strings.
@@ -113,7 +72,7 @@ func chunkGroupQuery(req types.ChunkGroupRequest, filter map[string]any) (body, 
 		"size":             0,
 		"track_total_hits": false,
 		"query":            query,
-		"aggs":             map[string]any{chunkGroupAggregation: map[string]any{"composite": composite}},
+		"aggs":             map[string]any{esoscommon.ChunkGroupAggregation: map[string]any{"composite": composite}},
 	}
 	if len(runtimeFields) > 0 {
 		body["runtime_mappings"] = runtimeFields
@@ -121,7 +80,7 @@ func chunkGroupQuery(req types.ChunkGroupRequest, filter map[string]any) (body, 
 	return body, composite, scriptedFields
 }
 
-func (e *Engine) searchChunkGroups(ctx context.Context, indexName string, body map[string]any) (*chunkGroupPage, error) {
+func (e *Engine) searchChunkGroups(ctx context.Context, indexName string, body map[string]any) (*esoscommon.ChunkGroupPage, error) {
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, fmt.Errorf("encode elasticsearch chunk grouping: %w", err)
@@ -138,8 +97,8 @@ func (e *Engine) searchChunkGroups(ctx context.Context, indexName string, body m
 	defer res.Body.Close()
 
 	var response struct {
-		TimedOut     bool                       `json:"timed_out"`
-		Aggregations map[string]*chunkGroupPage `json:"aggregations"`
+		TimedOut     bool                                  `json:"timed_out"`
+		Aggregations map[string]*esoscommon.ChunkGroupPage `json:"aggregations"`
 		Error        struct {
 			Type      string `json:"type"`
 			Reason    string `json:"reason"`
@@ -170,33 +129,9 @@ func (e *Engine) searchChunkGroups(ctx context.Context, indexName string, body m
 	if response.TimedOut {
 		return nil, fmt.Errorf("elasticsearch chunk grouping timed out")
 	}
-	page := response.Aggregations[chunkGroupAggregation]
+	page := response.Aggregations[esoscommon.ChunkGroupAggregation]
 	if page == nil {
 		return nil, fmt.Errorf("elasticsearch response is missing chunk groups")
 	}
 	return page, nil
-}
-
-var chunkGroupUnescape = strings.NewReplacer("%0A", "\n", "%25", "%")
-
-func decodeChunkGroupValue(key any) any {
-	value, ok := key.(string)
-	if !ok || value == "" {
-		return nil
-	}
-	if value[0] == 's' {
-		return value[1:]
-	}
-	items := make([]any, 0)
-	if len(value) == 1 {
-		return items
-	}
-	for item := range strings.SplitSeq(strings.TrimSuffix(value[1:], "\n"), "\n") {
-		if text, ok := strings.CutPrefix(item, "s"); ok {
-			items = append(items, chunkGroupUnescape.Replace(text))
-		} else {
-			items = append(items, nil)
-		}
-	}
-	return items
 }
